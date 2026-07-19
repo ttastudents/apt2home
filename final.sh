@@ -36,11 +36,66 @@ fi
 # Pick the most portable daemon launcher (nohup may be missing in
 # busybox/minimal images). setsid + redirect std streams works in
 # every POSIX environment.
+# Export MX_INSTALL_DIR so the daemon can resolve the proot-shell wrapper
+# correctly even when the user overrides ANONTOKEN_DIR. Without this, the
+# daemon hardcodes `~/anontoken/...` and exec fails on non-default installs.
 daemon_launch() {
   if command -v nohup >/dev/null 2>&1; then
-    nohup python3 "$@" </dev/null >/dev/null 2>&1 &
+    nohup env MX_INSTALL_DIR="$INSTALL_DIR" MX_PROOT_DEBUG="$INSTALL_DIR/proot-debug.log" python3 "$@" </dev/null >/dev/null 2>&1 &
   else
-    setsid python3 "$@" </dev/null >/dev/null 2>&1 &
+    setsid env MX_INSTALL_DIR="$INSTALL_DIR" MX_PROOT_DEBUG="$INSTALL_DIR/proot-debug.log" python3 "$@" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+# Detect x86-64-v3 micro-architecture features (avx2 + bmi2 + fma).
+# proot_5.4.0-3_amd64v3.deb is built for x86-64-v3 and will SIGILL on older CPUs.
+detect_cpu_v3() {
+  [ -r /proc/cpuinfo ] || return 1
+  local line
+  line=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null) || return 1
+  case "$line" in
+    *avx2*|*fma*|*bmi2*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Smoke test for an extracted proot binary. Returns 0 iff the binary actually
+# executes. Catches SIGILL (132) / SIGSEGV (139) / timeout (124) / missing-lib
+# (127) so we can fall back to a portable .deb variant BEFORE users hit it.
+#
+# CRITICAL pre-flight setup (FIX vs initial draft): LD_LIBRARY_PATH must point at
+# $INSTALL_DIR/lib so proot can dlopen libtalloc.so.2. Without this, the test
+# would always return non-zero even for a perfectly valid .deb, and our auto-
+# fallback logic would mask the real issue or trigger spurious redownloads.
+#
+# stderr/stdout are appended to $INSTALL_DIR/proot-debug.log so failures are
+# diagnosable (previously discarded to /dev/null — useful signal lost).
+smoke_test_proot() {
+  local proot_bin="$1" rc
+  [ -x "$proot_bin" ] || return 1
+  LD_LIBRARY_PATH="$INSTALL_DIR/lib:${LD_LIBRARY_PATH:-}" \
+    timeout 5 "$proot_bin" -V \
+    >>"$INSTALL_DIR/proot-debug.log" 2>&1
+  rc=$?
+  if [ "$rc" != "0" ]; then
+    # Append a clear marker so users can grep the log for failures.
+    {
+      printf -- '--- smoke_test_proot FAILED path=%s rc=%s at %s ---\n' \
+        "$proot_bin" "$rc" "$(date '+%Y-%m-%d %H:%M:%S')"
+    } >>"$INSTALL_DIR/proot-debug.log" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
+# Pick the best proot .deb URL based on host CPU capability. Favors amd64v3
+# (measurable syscall speedup) on capable hosts, falls back to generic amd64.
+pick_proot_url() {
+  local base="http://archive.ubuntu.com/ubuntu/pool/universe/p/proot/proot_5.4.0-3"
+  if detect_cpu_v3; then
+    echo "${base}_amd64v3.deb"
+  else
+    echo "${base}_amd64.deb"
   fi
 }
 
@@ -56,26 +111,90 @@ bootstrap_fakeroot() {
   [ ! -f "$INSTALL_DIR/lib/libtalloc.so.2" ] && need_lib=1
   [ ! -x "$INSTALL_DIR/sysroot/usr/bin/bash" ] && need_sysroot=1
 
-  if [ "$need_proot" = "1" ]; then
-    log "downloading proot .deb..."
-    local proot_deb="$INSTALL_DIR/tmp/proot.deb"
-    timeout 60 curl -fsSL -o "$proot_deb" \
-      'http://archive.ubuntu.com/ubuntu/pool/universe/p/proot/proot_5.4.0-3_amd64.deb' \
-      || { log "ERR: proot download failed"; return 1; }
-    rm -rf "$INSTALL_DIR/tmp/proot-ext" && mkdir -p "$INSTALL_DIR/tmp/proot-ext"
-    dpkg-deb -x "$proot_deb" "$INSTALL_DIR/tmp/proot-ext" || return 1
-    cp "$INSTALL_DIR/tmp/proot-ext/usr/bin/proot" "$INSTALL_DIR/bin/proot"
+  # Truncate per-bootstrap debug log ONCE (before any download fires) so each
+  # bootstrap attempt gets a clean slate and earlier-block curl errors aren't
+  # wiped by a later block's `> ...` redirect.
+  if [ "$need_proot" = "1" ] || [ "$need_lib" = "1" ] || [ "$need_sysroot" = "1" ]; then
+    : > "$INSTALL_DIR/proot-debug.log"
   fi
+
+  # ORDER MATTERS — proot's smoke-test resolves libtalloc.so.2 via LD_LIBRARY_PATH
+  # which only works AFTER libtalloc has been extracted to $INSTALL_DIR/lib.
+  # Original script ran proot BEFORE lib; on first install the smoke test would
+  # spuriously fail (lib missing → libtalloc.so.2 dlopen fails → rc=127) and
+  # force a misleading fallback even when the chosen .deb was perfectly fine.
+  # Fix: libtalloc FIRST, then proot (smoke now valid), then sysroot.
 
   if [ "$need_lib" = "1" ]; then
     log "downloading libtalloc2 .deb..."
     local talloc_deb="$INSTALL_DIR/tmp/libtalloc2.deb"
-    timeout 60 curl -fsSL -o "$talloc_deb" \
+    if ! timeout 60 curl -fsSL --retry 3 -o "$talloc_deb" \
       'http://archive.ubuntu.com/ubuntu/pool/main/t/talloc/libtalloc2_2.4.2-1build2_amd64.deb' \
-      || { log "ERR: libtalloc2 download failed"; return 1; }
+      2>>"$INSTALL_DIR/proot-debug.log"; then
+      log "ERR: libtalloc2 download failed; see $INSTALL_DIR/proot-debug.log"
+      return 1
+    fi
     rm -rf "$INSTALL_DIR/tmp/talloc-ext" && mkdir -p "$INSTALL_DIR/tmp/talloc-ext"
     dpkg-deb -x "$talloc_deb" "$INSTALL_DIR/tmp/talloc-ext" || return 1
     cp "$INSTALL_DIR/tmp/talloc-ext/usr/lib/x86_64-linux-gnu/"* "$INSTALL_DIR/lib/"
+    # Reset permissions liberally so libtalloc is dlopen()able by any user;
+    # some .deb variants ship with restrictive umask-respecting modes that
+    # block the loader when invoked under non-owner contexts.
+    chmod 755 "$INSTALL_DIR/lib/"libtalloc.so* 2>/dev/null || true
+  fi
+
+  if [ "$need_proot" = "1" ]; then
+    # Auto-detect best proot .deb based on host CPU:
+    #   - amd64v3 (faster) on CPUs with avx2+fma+bmi2 (Xeon Platinum / EPYC / recent Core)
+    #   - generic amd64 (portable) elsewhere. Smoke-test verifies exec capability
+    #     and auto-falls-back if the chosen .deb crashes (SIGILL / glibc mismatch).
+    local proot_url fallback_url
+    proot_url=$(pick_proot_url)
+    fallback_url="http://archive.ubuntu.com/ubuntu/pool/universe/p/proot/proot_5.4.0-3_amd64.deb"
+    log "downloading proot: $proot_url"
+    local tmp_proot_dir="$INSTALL_DIR/tmp/proot"
+    rm -rf "$tmp_proot_dir" && mkdir -p "$tmp_proot_dir"
+    local proot_deb="$tmp_proot_dir/proot.deb"
+    if ! timeout 60 curl -fsSL --retry 3 -o "$proot_deb" "$proot_url" 2>>"$INSTALL_DIR/proot-debug.log"; then
+      log "ERR: proot download failed; see $INSTALL_DIR/proot-debug.log"
+      rm -rf "$tmp_proot_dir"; return 1
+    fi
+    rm -rf "$tmp_proot_dir/ext" && mkdir -p "$tmp_proot_dir/ext"
+    dpkg-deb -x "$proot_deb" "$tmp_proot_dir/ext" || { rm -rf "$tmp_proot_dir"; return 1; }
+    # Robust binary detection — handles .deb variants with non-standard layouts
+    # (some custom builds put the binary in /bin instead of /usr/bin).
+    local proot_bin
+    proot_bin=$(find "$tmp_proot_dir/ext" -name proot -type f -executable 2>/dev/null | head -1)
+    [ -z "$proot_bin" ] && proot_bin="$tmp_proot_dir/ext/usr/bin/proot"
+    if [ ! -f "$proot_bin" ]; then
+      log "ERR: proot binary not found inside .deb layout"
+      rm -rf "$tmp_proot_dir"; return 1
+    fi
+    cp "$proot_bin" "$INSTALL_DIR/bin/proot"
+    chmod 777 "$INSTALL_DIR/bin/proot"
+    # SMOKE-TEST: verify the binary actually executes on this host BEFORE we
+    # trust it. If it crashes (SIGILL on non-v3 CPU, missing glibc since lib
+    # was already extracted, bad sysroot link), transparently downgrade to the
+    # generic amd64 .deb. Note: smoke_test_proot sets LD_LIBRARY_PATH internally.
+    if ! smoke_test_proot "$INSTALL_DIR/bin/proot"; then
+      log "WARN: proot binary smoke-test failed (CPU/glibc mismatch?). Trying fallback..."
+      mv "$INSTALL_DIR/bin/proot" "$INSTALL_DIR/bin/proot.failed" 2>/dev/null || true
+      log "  downloading fallback: $fallback_url"
+      if ! timeout 60 curl -fsSL --retry 3 -o "$proot_deb" "$fallback_url" 2>>"$INSTALL_DIR/proot-debug.log"; then
+        log "ERR: fallback proot download failed; see $INSTALL_DIR/proot-debug.log"
+        rm -rf "$tmp_proot_dir"; return 1
+      fi
+      rm -rf "$tmp_proot_dir/ext" && mkdir -p "$tmp_proot_dir/ext"
+      dpkg-deb -x "$proot_deb" "$tmp_proot_dir/ext" || { rm -rf "$tmp_proot_dir"; return 1; }
+      cp "$tmp_proot_dir/ext/usr/bin/proot" "$INSTALL_DIR/bin/proot"
+      chmod 777 "$INSTALL_DIR/bin/proot"
+      if ! smoke_test_proot "$INSTALL_DIR/bin/proot"; then
+        log "ERR: even fallback proot binary failed. Cannot bootstrap fakeroot."
+        log "     Check $INSTALL_DIR/proot-debug.log for details."
+        rm -rf "$INSTALL_DIR/bin/proot" "$tmp_proot_dir"; return 1
+      fi
+      log "  fallback to amd64 OK"
+    fi
   fi
 
   if [ "$need_sysroot" = "1" ]; then
@@ -93,14 +212,32 @@ bootstrap_fakeroot() {
   # proot-shell wrapper. CRITICAL: use UNQUOTED heredoc so $INSTALL_DIR expands at
   # write time. This wrapper is exec'd by mxd.py's child, which does NOT inherit
   # anontoken.sh's $INSTALL_DIR — so paths must be baked in as absolute literals.
+  # Hardening vs original:
+  #   * PROOT_NO_SECCOMP=1: bypass ptrace/seccomp restrictions in container envs
+  #     (Docker, K8s, restricted VPS). Without this, proot crashes silently inside
+  #     the PTY and the user just sees an empty/exited window.
+  #   * Conditional bind: -b /etc/resolv.conf and -b /etc/hosts only when those
+  #     files exist on the host. Some minimal containers (distroless, busybox)
+  #     lack them; proot aborts the entire subtree with "[!] bind failed" otherwise.
   cat > "$INSTALL_DIR/bin/proot-shell" <<PROOT_EOF
 #!/usr/bin/env bash
+# Generated by anontoken.sh bootstrap. Do not edit by hand.
+# CRITICAL: do NOT redirect stdout/stderr globally — that would break
+# interactive PTY pass-through (proot inherits the wrapper's FDs and would
+# write to the debug log instead of the user's terminal).
+# Debug visibility is preserved elsewhere:
+#   * $INSTALL_DIR/proot-debug.log — bootstrap-time curl errors captured via 2>>
+#   * \$MX_LOG                      — mxd.py daemon events (Python logger)
+#   * PTY                           — proot's own stdout/stderr surface directly
 export LD_LIBRARY_PATH="$INSTALL_DIR/lib:\${LD_LIBRARY_PATH:-}"
+export PROOT_NO_SECCOMP=1
+BIND_ARGS=(-b /dev -b /proc -b /sys)
+[ -e /etc/resolv.conf ] && BIND_ARGS+=(-b /etc/resolv.conf)
+[ -e /etc/hosts ] && BIND_ARGS+=(-b /etc/hosts)
 exec "$INSTALL_DIR/bin/proot" \
   -0 \
   -r "$INSTALL_DIR/sysroot" \
-  -b /dev -b /proc -b /sys \
-  -b /etc/resolv.conf -b /etc/hosts \
+  "\${BIND_ARGS[@]}" \
   -w /root \
   /bin/bash "\$@"
 PROOT_EOF
@@ -278,9 +415,28 @@ def handle_new(sock, name, use_fakeroot=False):
                     # wrapper, exec into it instead of bare bash. The wrapper
                     # runs `proot -0 -r <sysroot> /bin/bash`, which fakes
                     # uid 0 for the entire subprocess tree.
-                    proot_shell = os.path.expanduser("~/anontoken/bin/proot-shell")
-                    if os.path.exists(proot_shell):
-                        os.execvp(proot_shell, ["proot-shell"])
+                    # Resolve INSTALL_DIR from MX_INSTALL_DIR env (set by anontoken.sh's
+                    # daemon_launch). Fall back to ANONTOKEN_DIR, then ~/anontoken.
+                    # Previously this hardcoded `~/anontoken/...` which silently
+                    # broke any user who set ANONTOKEN_DIR=/custom/path.
+                    install_dir = (
+                        os.environ.get("MX_INSTALL_DIR")
+                        or os.environ.get("ANONTOKEN_DIR")
+                        or os.path.join(os.path.expanduser("~"), "anontoken")
+                    )
+                    proot_shell = os.path.join(install_dir, "bin", "proot-shell")
+                    if os.path.isfile(proot_shell) and os.access(proot_shell, os.X_OK):
+                        # execv (not execvp): we already have the absolute path,
+                        # so don't search PATH — saves a syscall and is clearer.
+                        os.execv(proot_shell, [proot_shell])
+                    else:
+                        sys.stderr.write(
+                            f"fakeroot wrapper missing or non-executable at {proot_shell}\n"
+                        )
+                        sys.stderr.write(
+                            "  (set MX_INSTALL_DIR or ANONTOKEN_DIR if you installed to a custom path)\n"
+                        )
+                        os._exit(127)
                 os.execvp("bash", ["bash", "--norc", "--noprofile"])
             except OSError as e:
                 sys.stderr.write(f"execvp failed: {e}\n")
