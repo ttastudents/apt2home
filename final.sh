@@ -60,7 +60,7 @@ bootstrap_fakeroot() {
     log "downloading proot .deb..."
     local proot_deb="$INSTALL_DIR/tmp/proot.deb"
     timeout 60 curl -fsSL -o "$proot_deb" \
-      'http://archive.ubuntu.com/ubuntu/pool/universe/p/proot/proot_5.1.0-1.3_amd64.deb' \
+      'http://archive.ubuntu.com/ubuntu/pool/universe/p/proot/proot_5.4.0-3_amd64.deb' \
       || { log "ERR: proot download failed"; return 1; }
     rm -rf "$INSTALL_DIR/tmp/proot-ext" && mkdir -p "$INSTALL_DIR/tmp/proot-ext"
     dpkg-deb -x "$proot_deb" "$INSTALL_DIR/tmp/proot-ext" || return 1
