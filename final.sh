@@ -82,7 +82,7 @@ bootstrap_fakeroot() {
     log "downloading Ubuntu base rootfs (~30MB) — first time only..."
     local sysroot_tar="$INSTALL_DIR/tmp/ubuntu-base.tar.gz"
     timeout 240 curl -fsSL -o "$sysroot_tar" \
-      'http://cdimage.ubuntu.com/ubuntu-base/releases/noble/release/ubuntu-base-24.04.4-base-amd64.tar.gz' \
+      'http://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04-base-amd64.tar.gz' \
       || { log "ERR: sysroot download failed"; return 1; }
     rm -rf "$INSTALL_DIR/sysroot" && mkdir -p "$INSTALL_DIR/sysroot"
     log "extracting Ubuntu base rootfs..."
